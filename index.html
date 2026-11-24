@@ -424,8 +424,14 @@ footer .glow{
   <div class="badges">
     <span class="badge">目标平台 <span class="ac">Minecraft Java 1.20.5+</span></span>
     <span class="badge">前端 <span class="mg">libclang</span> / 后端 <span class="ac">C++17</span></span>
-    <span class="badge">进度 <span class="gn">V1.0 实测通过</span></span>
+    <span class="badge">进度 <span class="gn">V2.0 部分完成</span></span>
     <span class="badge">构建 <span class="ac">CMake + MinGW</span></span>
+  </div>
+  <div style="margin-top:22px;animation:fadeInUp .8s ease .75s both">
+    <a href="https://xlm321.dpdns.org/craftlang/" target="_blank" rel="noopener"
+       class="badge" style="display:inline-block;text-decoration:none;color:var(--cyan);border-color:rgba(0,240,255,.45);background:rgba(0,240,255,.08)">
+      🌐 在线阅读本介绍 <span class="ac">xlm321.dpdns.org/craftlang/</span>
+    </a>
   </div>
   <div class="tag-cloud" style="margin-top:24px">
     <span>scoreboard</span><span>storage</span><span>宏函数</span><span>AST</span>
@@ -454,6 +460,7 @@ footer .glow{
   <h2><span class="num">1</span>整体流程：六步，两个工具</h2>
   <p class="tip" style="margin-bottom:20px">
     一份 C 源码变成能在游戏里跑的数据包，中间经过 <b>编译器</b>（翻译）和 <b>链接器</b>（组装）两个独立程序。往下看，每个阶段都标了对应的代码文件位置。
+    此外项目还有第三个程序 <code>craftsim</code>（模拟器），用于离线模拟执行 mcfunction，不参与产出链路，见 §12.3。
   </p>
 
   <div class="flow">
@@ -1383,7 +1390,7 @@ CXTranslationUnit unit = clang_parseTranslationUnit(
     "linkFile": [
         "build\\test_symbols.json",      <span class="cm">// test.c 编译产物</span>
         "build\\test2_symbols.json",     <span class="cm">// test2.c 编译产物</span>
-        "build\\if_test_symbols.json",   <span class="cm">// if_test.c 编译产物</span>
+        "build\\test_scope_symbols.json",<span class="cm">// test_scope.c 编译产物</span>
         "mcstd\\mcstd_symbols.json"      <span class="cm">// 内建库预编译产物</span>
     ],
     "outputPath": "build\\craftlang"
@@ -1391,128 +1398,91 @@ CXTranslationUnit unit = clang_parseTranslationUnit(
     <p class="tip" style="margin-top:10px">
       <span class="c">test.c</span> 定义了 <code>add/sub/mul/divi/mod/main</code> 等函数 + 全局变量 <code>g1</code> + <code>extern g2</code>。
       <span class="c">test2.c</span> 定义了 <code>judge</code> 函数 + 全局变量 <code>g2</code>（满足 test.c 的 extern 引用）。
-      <span class="c">mcstd</span> 提供了 <code>print_int</code> 内建函数。
-      链接器把三份符号表合并，<code>g2</code> 在 test.c 中 extern、test2.c 中定义，链接器检查通过后分配统一编号。
+      <span class="c">test_scope.c</span> 演示块级作用域。
+      <span class="c">mcstd</span> 提供了 <code>print_int</code> 内建函数（<span class="a">必须包含</span>，否则 print_int 报未定义 extern）。
+      链接器把四份符号表合并，<code>g2</code> 在 test.c 中 extern、test2.c 中定义，链接器检查通过后分配统一编号。
     </p>
   </div>
 </section>
 
 <!-- ══════════════ §8 If 语句 ══════════════ -->
-<section>
-  <h2><span class="num am">8</span>If 语句 — 当前状态 & 未完成分析</h2>
-  <p class="tip">这是项目<span class="a">当前正在开发中</span>的功能。脚手架已经搭好，但关键的连接逻辑还没写。</p>
+<section id="if-section">
+  <h2><span class="num am">8</span>If 语句 — 控制流已打通</h2>
+  <p class="tip"><code>if/else</code> 是 V2.0 控制流里<span class="g">第一个完整落地</span>的功能：条件跳转、分支调用、分支合并、return 穿透全部已实现并接入运行时。核心机制是两个全局标记 <code>ifFlag</code> 与 <code>interrupted</code>。</p>
 
   <div class="status-grid">
     <div class="card status good">
-      <h3>✅ 已实现的部分 <span class="mini">代码已有</span></h3>
+      <h3>✅ 已打通的环节 <span class="mini">代码已有</span></h3>
       <ul>
-        <li><code>deal_cursor(CXCursor_IfStmt)</code> 在 <code>compiler.cpp:671-722</code></li>
-        <li>条件表达式求值：<code>start_deal_expr(condition)</code> 正确计算条件值</li>
-        <li>then 分支编译为独立文件：<code>.f.{N}.f._{M}.mcfunction</code></li>
-        <li>else 分支编译为独立文件：<code>.f.{N}.f._{M+1}.mcfunction</code></li>
-        <li>分支文件内容正确生成（内部语句都被翻译了）</li>
-        <li>上下文保存/恢复：<code>oldCurrentContent</code>、<code>oldCurrentFile</code> 等</li>
+        <li>条件求值：<code>start_deal_expr(condition)</code> 的结果存入临时量 <code>?(space)_tmp_N</code></li>
+        <li>then / else 各编译为独立分支文件 <code>.f.{N}.f._{M}.mcfunction</code></li>
+        <li>条件跳转：<code>execute if score ... matches 1 run function ... with storage</code></li>
+        <li>分支传上下文：通过 <code>with storage</code> 让分支继承父函数的 <code>functionSpace</code></li>
+        <li>分支合并：then 末尾置 <code>ifFlag = 1</code>，父函数据此决定是否执行 else</li>
+        <li>return 穿透：两个 <code>interruptedHandle</code> 让分支里的 return 继续向上退出</li>
       </ul>
     </div>
     <div class="card status warn">
-      <h3>⏳ 未完成的部分 <span class="mini">需要补充</span></h3>
+      <h3>⏳ 尚未实现 <span class="mini">V2.0 剩余部分</span></h3>
       <ul>
-        <li><span class="r">没有生成条件跳转指令</span>：条件求值结果存在临时量里但从未被使用</li>
-        <li><span class="r">没有生成分支调用指令</span>：then/else 文件存在但从不被调用</li>
-        <li><span class="r">没有分支合并</span>：执行完 then 或 else 后缺少汇合点</li>
-        <li><span class="r">没有处理 else if</span>：当前 else if 被 clang 解析为嵌套 if，但 else 分支里的 if 也一样缺连接</li>
+        <li><code>while</code> / <code>do-while</code> / <code>for</code> 循环（规划为<span class="c">尾递归函数</span>）</li>
+        <li>受限指针、变长数组、与手写 mcfunction 的混合构建</li>
+        <li><code>if (x)</code> 只认结果为 <span class="a">1</span>；比较运算产出 1/0 正常，但 <code>x = 2</code> 时不进分支</li>
+        <li>递归机制已就绪（<code>functionSpace</code> 深度计数），但尚未运行时实测</li>
       </ul>
     </div>
   </div>
 
   <div class="card" style="margin-top:18px">
-    <h3><span class="dot dm"></span>8.1 当前代码做了什么</h3>
-    <p class="tip">以下是 <code>compiler.cpp:671-722</code> 的逐行分析：</p>
-<pre class="code"><code><span class="kw">case</span> CXCursor_IfStmt:
-{
-    <span class="cm">// ① 解析 if 的三个子节点：condition, then, [else]</span>
-    std::vector&lt;CXCursor&gt; children = getChildCursors(cursor);
-    CXCursor condition = children[0];   <span class="cm">// 条件表达式</span>
-    CXCursor then = children[1];        <span class="cm">// then 分支</span>
-    <span class="kw">bool</span> has_else = children.size() == 3;  <span class="cm">// 是否有 else</span>
+    <h3><span class="dot dm"></span>8.1 ifFlag：分支如何二选一并重新汇合</h3>
+    <p class="tip">父函数先把 <code>ifFlag</code> 清零，再把条件临时量和栈帧号通过 <code>with storage</code> 交给 then 分支；then 分支正常跑完时把 <code>ifFlag</code> 置 1，父函数据此跳过 else。对应 <code>compiler.cpp:699-753</code>：</p>
+<pre class="code"><code><span class="cm"># ═══ 父函数：分发 then / else ═══</span>
+scoreboard players set craftlang ifFlag 0
+<span class="cm"># 把当前栈帧号同步进 storage，供分支宏展开使用</span>
+execute store result storage craftlang functionSpace int 1 run scoreboard players get craftlang functionSpace
+<span class="cm"># 条件为 1 → 调用 then 分支，继承父函数 storage</span>
+execute if score craftlang ?(space)_tmp_0 matches 1 run function craftlang:.f.1.f._0 with storage craftlang
+<span class="cm"># （有 else 时）then 把 ifFlag 置 1，这里只在 ifFlag 仍为 0 时调用 else</span>
+execute if score craftlang ifFlag matches 0 run function craftlang:.f.1.f._1 with storage craftlang
 
-    <span class="cm">// ② 求值条件表达式（得到临时量，但从未使用！）</span>
-    ExprResult tmp = start_deal_expr(condition);
-
-    <span class="cm">// ③ 保存当前上下文</span>
-    std::string oldCurrentContent = current_content;
-    <span class="kw">auto</span> name = <span class="st">".f."</span> + std::to_string(current_function.number)
-                + <span class="st">".f._"</span> + std::to_string(childrenFunctionCounter++);
-    fs::path oldCurrentFile = current_file;
-    <span class="kw">bool</span> oldIsInFunction = isInFunction;
-
-    <span class="cm">// ④ 编译 then 分支到独立文件</span>
-    current_content = <span class="st">""</span>;
-    current_file = name;
-    isInFunction = <span class="kw">false</span>;
-    deal_cursor(then);  <span class="cm">// 生成 then 内部的所有命令</span>
-
-    <span class="cm">// ⑤ 输出 then 文件</span>
-    std::ofstream outputFile(function_path / (current_file.string() + <span class="st">".mcfunction"</span>), ...);
-    outputFile &lt;&lt; addDollarPrefix(current_content);
-    outputFile.close();
-
-    <span class="cm">// ⑥ 如果有 else，同样编译到独立文件</span>
-    <span class="kw">if</span> (has_else) {
-        current_content = <span class="st">""</span>;
-        name = <span class="st">".f."</span> + ... + <span class="st">".f._"</span> + std::to_string(childrenFunctionCounter++);
-        current_file = name;
-        isInFunction = <span class="kw">false</span>;
-        <span class="kw">auto</span> then = children[2];  <span class="cm">// 注意：这里变量名是 then 但实际是 else</span>
-        deal_cursor(then);
-        <span class="cm">// 输出 else 文件</span>
-    }
-
-    <span class="cm">// ⑦ 恢复上下文</span>
-    current_content = oldCurrentContent;  <span class="cm">// 恢复父函数内容</span>
-    current_file = oldCurrentFile;
-    isInFunction = oldIsInFunction;
-    <span class="kw">break</span>;
-}</code></pre>
-  </div>
-
-  <div class="card">
-    <h3><span class="dot dm"></span>8.2 缺少什么：需要补充的代码</h3>
-    <p class="tip">在恢复上下文之前，需要生成条件跳转指令来连接父函数和分支文件：</p>
-<pre class="code"><code><span class="cm">// ═══ 需要补充的代码 ═══</span>
-<span class="cm">// 在 ⑦ 恢复上下文之前，生成条件跳转：</span>
-
-<span class="cm">// 从条件临时量中读取值到共享 tmp</span>
-addCommand(<span class="st">"scoreboard players operation "</span> + config.name + <span class="st">" tmp = "</span>
-         + config.name + <span class="st">" ?(space)_tmp_"</span> + std::to_string(tmp.tmp_number) + <span class="st">"\n"</span>);
-
-<span class="cm">// 条件为真 → 跳转到 then 分支</span>
-addCommand(<span class="st">"execute if score "</span> + config.name + <span class="st">" tmp matches 1 run function "</span>
-         + config.name + <span class="st">":.f."</span> + std::to_string(current_function.number)
-         + <span class="st">".f._"</span> + std::to_string(then_number) + <span class="st">".f. with storage "</span> + config.name + <span class="st">"\n"</span>);
-
-<span class="kw">if</span> (has_else) {
-    <span class="cm">// 条件为假 → 跳转到 else 分支</span>
-    addCommand(<span class="st">"execute unless score "</span> + config.name + <span class="st">" tmp matches 1 run function "</span>
-             + config.name + <span class="st">":.f."</span> + std::to_string(current_function.number)
-             + <span class="st">".f._"</span> + std::to_string(else_number) + <span class="st">".f. with storage "</span> + config.name + <span class="st">"\n"</span>);
-}</code></pre>
-    <div class="glow-box warn">
-      <span class="a">⚠ 设计挑战</span>：then/else 分支文件需要接收父函数的 <code>functionSpace</code>，才能访问父函数的局部变量。
-      所以分支调用必须用 <code>function ... with storage</code> 传递当前 storage 上下文。
-      此外，分支文件末尾需要 <code>return 0</code>（mcfunction 要求），但 return 之后不能有后续指令——这可能导致分支和父函数后续代码的衔接问题。
-      可以考虑分支文件最后不 return，而是用 <code>function</code> 调用回到父函数的「续接点」——但这需要额外的函数拆分。
+<span class="cm"># ═══ then 分支文件 .f.1.f._0.mcfunction ═══</span>
+<span class="cm"># ...分支内的语句命令...</span>
+scoreboard players set craftlang ifFlag 1   <span class="cm"># 成功走完 → 标记，父函数跳过 else</span></code></pre>
+    <div class="glow-box">
+      <span class="c">⚡ 为什么用 ifFlag 而不是直接 else</span>：分支是<u>独立 mcfunction</u>，父函数无法在「调用返回后」可靠地知道分支是否正常结束（分支里可能 <code>return</code> 提前退出）。
+      <code>ifFlag</code> 作为跨函数的共享标记，让「是否需要走 else」在分支结束后仍可判定。
     </div>
   </div>
 
   <div class="card">
-    <h3><span class="dot dm"></span>8.3 设计文档中的规划（V2.0）</h3>
-    <p class="tip">根据 <code>design.md</code>，V2.0 的控制流设计：</p>
+    <h3><span class="dot dm"></span>8.2 interrupted：return 如何穿过 if 继续向上退出</h3>
+    <p class="tip">C 的 <code>return</code> 写在 if 分支里时，必须能一路退出父函数。编译器用全局 <code>interrupted</code> 做协议：<code>0</code> 正常、<code>2</code> 表示 return。分支返回后，父函数用 <code>interruptedHandle</code> 决定是否继续 <code>return 0</code> 向上冒泡：</p>
+<pre class="code"><code><span class="cm">// compiler.cpp:51-56 — 统一的收尾片段</span>
+<span class="kw">static const</span> std::string &amp;interruptedHandle(<span class="kw">int</span> index) {
+    <span class="kw">static const</span> std::string handles[] = {
+        <span class="st">"execute if score &lt;name&gt; interrupted matches 1 run "</span>
+        <span class="st">"scoreboard players set &lt;name&gt; interrupted 0\n"</span>,
+        <span class="st">"execute unless score &lt;name&gt; interrupted matches 0 run return 0\n"</span>
+    };
+    <span class="kw">return</span> handles[index];
+}
+
+<span class="cm">// if 分支调用后紧跟：清理标记 + 必要时向上 return</span>
+... run function &lt;name&gt;:&lt;branch&gt; with storage &lt;name&gt;
+interruptedHandle(0) + interruptedHandle(1)</code></pre>
+    <div class="glow-box warn">
+      <span class="a">⚠ 已知限制</span>：int 函数的空 <code>return;</code> 不会写 <code>return</code> objective，也不会置 <code>interrupted</code>，函数会继续执行到末尾——应写 <code>return &lt;expr&gt;;</code>。另外 <code>if</code> 条件只认结果 1，比较运算正常，但非零非一的值不会进分支。
+    </div>
+  </div>
+
+  <div class="card">
+    <h3><span class="dot dm"></span>8.3 控制流全貌与后续规划</h3>
     <table>
-      <tr><th>控制流语句</th><th>编译策略</th></tr>
-      <tr><td><code>if / else</code></td><td>编译为独立函数，用 <code>execute if/unless score</code> 实现条件跳转</td></tr>
-      <tr><td><code>while / for</code></td><td>编译为<span class="c">尾递归函数</span>，在函数末尾根据条件决定是否继续递归</td></tr>
-      <tr><td>所有控制流子块</td><td>接收相同的 <code>stack</code> 宏参数，共享父函数的局部变量</td></tr>
+      <tr><th>控制流语句</th><th>编译策略</th><th>状态</th></tr>
+      <tr><td><code>if / else</code></td><td>独立分支函数 + <code>ifFlag</code> 二选一 + <code>with storage</code> 传栈帧</td><td><span class="g">已实现</span></td></tr>
+      <tr><td><code>return</code>（含分支内）</td><td><code>return</code> objective + <code>interrupted = 2</code> 逐层冒泡</td><td><span class="g">已实现</span></td></tr>
+      <tr><td><code>while / for</code></td><td>按 <code>design.md</code> 规划为尾递归函数，末尾依条件决定是否继续</td><td><span class="a">未开始</span></td></tr>
+      <tr><td>递归</td><td><code>functionSpace</code> 深度计数已就绪</td><td><span class="a">待实测</span></td></tr>
     </table>
   </div>
 </section>
@@ -1619,14 +1589,17 @@ addCommand(<span class="st">"execute if score "</span> + config.name + <span cla
 <section>
   <h2><span class="num gn">11</span>游戏运行时：程序怎么活起来的？</h2>
   <div class="card">
-    <h3><span class="dot dg"></span>11.1 四大机制的角色</h3>
+    <h3><span class="dot dg"></span>11.1 六个运行时机制的角色</h3>
     <table>
       <tr><th style="width:150px">Minecraft 机制</th><th>在 CraftLang 中的角色</th><th>通俗比喻</th></tr>
       <tr><td><code>计分板 scoreboard</code></td><td>程序的「内存」——所有 int 变量、临时量、函数返回值都存在这里</td><td>一本「名字 → 数字」的记账本</td></tr>
       <tr><td><code>存储 storage</code></td><td>函数调用的「参数快递箱」——调用前把实参打包进 storage，被调用方从 storage 取出</td><td>传递参数的快递盒</td></tr>
       <tr><td><code>宏函数 /function ... with</code></td><td>函数模板机制——同一份命令模板，每次调用时 <code>$(N)</code> 被替换为不同的值</td><td>一张填空表，每次填不同的数</td></tr>
-      <tr><td><code>functionSpace</code> 计分板</td><td>「栈指针」——调用深度计数器。调用时 +1，返回时 -1。局部变量用它做地址前缀</td><td>摞盘子，每层有自己的变量</td></tr>
+      <tr><td><code>functionSpace</code></td><td>「栈指针」——调用深度计数器。调用时 +1，返回时 -1。局部变量用它做地址前缀</td><td>摞盘子，每层有自己的变量</td></tr>
+      <tr><td><code>ifFlag</code></td><td>控制流标记——then 分支正常结束置 1，父函数据此决定跳过 else</td><td>路口的「已走这边」路标</td></tr>
+      <tr><td><code>interrupted</code></td><td>return 协议——0 正常、2 表示 return，逐层向上穿透 if 与函数调用</td><td>「立即下班」的传递令牌</td></tr>
     </table>
+    <p class="tip" style="margin-top:12px">这四个全局 objective（<code>functionSpace</code> / <code>tmp</code> / <code>ifFlag</code> / <code>interrupted</code>）由 <code>start.mcfunction</code> 统一创建并初始化。详见 <a href="#if-section" style="color:var(--cyan)">§8 控制流</a>。</p>
   </div>
 
   <div class="card">
@@ -1708,19 +1681,21 @@ scoreboard players operation craftlang $(functionSpace)_tmp_2 = craftlang return
 
   <div class="card">
     <h3><span class="dot dc"></span>12.2 CMake 构建</h3>
-    <p class="tip">CMakeLists.txt 产出两个目标：<code>craftlang.exe</code>（编译器）和 <code>craftlinker.exe</code>（链接器）。</p>
+    <p class="tip">CMakeLists.txt 产出三个目标：<code>craftlang.exe</code>（编译器）、<code>craftlinker.exe</code>（链接器）、<code>craftsim.exe</code>（模拟器，要求 C++23）。</p>
 <pre class="code"><code><span class="cm"># 设置 libclang 路径</span>
 $env:LIBCLANG_PATH = <span class="st">"C:\Program Files\LLVM"</span>
 
 <span class="cm"># 配置（MinGW Makefiles）</span>
 cmake -G <span class="st">"MinGW Makefiles"</span> -B build
 
-<span class="cm"># 构建</span>
+<span class="cm"># 构建全部三个目标</span>
 cmake --build build
+<span class="cm"># 也可只构建某一个：cmake --build build --target craftlang</span>
 
 <span class="cm"># DEBUG 模式构建（输出更多日志）</span>
 cmake -G <span class="st">"MinGW Makefiles"</span> -B build -DCMAKE_CXX_FLAGS=<span class="st">"-D_DEBUG"</span>
 cmake --build build</code></pre>
+    <p class="tip" style="margin-top:8px">构建产物：<code>build/craftlang.exe</code>、<code>build/craftlinker.exe</code>、<code>build/craftsim.exe</code>。</p>
     <p class="tip" style="margin-top:8px">
       CMake 用 <code>file(GLOB_RECURSE)</code> 收集源文件，<span class="a">新增/删除 src 下的 .cpp 后需重新运行配置命令</span>。
       构建后会自动把 <code>libclang.dll</code> 复制到可执行文件旁。
@@ -1732,13 +1707,21 @@ cmake --build build</code></pre>
 <pre class="code"><code><span class="cm"># 1. 编译每个 C 源文件（生成中间产物）</span>
 build\craftlang.exe example\test.c
 build\craftlang.exe example\test2.c
-build\craftlang.exe example\if_test.c
+build\craftlang.exe example\test_scope.c
 
-<span class="cm"># 2. 链接成完整数据包</span>
+<span class="cm"># 2. 链接成完整数据包（mcstd 必须包含在内，否则 print_int 报未定义 extern）</span>
 build\craftlinker.exe example\setting.json
 
 <span class="cm"># 3. 把 build\craftlang\craftlang\ 复制到游戏存档的 datapacks 目录</span>
-<span class="cm"># 游戏加载时自动执行 start → 初始化 → 调用 main()</span></code></pre>
+<span class="cm"># 游戏加载时自动执行 start → 初始化 → 调用 main()</span>
+
+<span class="cm"># 4.（可选）用 craftsim 模拟执行手写数据包 example/test</span>
+<span class="cm">#    需在仓库根目录运行；say/return/scoreboard/execute/function 可用</span>
+build\craftsim.exe</code></pre>
+    <div class="glow-box warn">
+      <span class="a">⚠ 当前限制</span>：仅支持 <code>int</code> 类型；<code>while</code>/<code>for</code> 循环编译会报 <code>unsupported cursor</code>；
+      <code>craftsim</code> 的 <code>data</code> 命令尚未实现，固定加载 <code>example/test</code> 并执行 <code>test:test</code>。
+    </div>
   </div>
 </section>
 
@@ -1755,15 +1738,26 @@ build\craftlinker.exe example\setting.json
 │  ├─ linker/
 │  │  ├─ <span class="dir">config.h</span>        <span class="cm">// 链接器配置结构体</span>
 │  │  └─ <span class="dir">linker.h</span>        <span class="cm">// 链接器接口（linkFile, dealFile, link）</span>
+│  ├─ sim/
+│  │  ├─ <span class="dir">sim.hpp</span>         <span class="cm">// Storage/Scoreboard 全局实例声明</span>
+│  │  ├─ <span class="dir">storage.hpp</span>     <span class="cm">// NBT 类型 / 路径求值器 / Storage / Scoreboard</span>
+│  │  ├─ <span class="dir">function.hpp</span>    <span class="cm">// 分词器 / 宏展开 / 执行循环 / 命令分发表</span>
+│  │  └─ <span class="dir">datapack.hpp</span>    <span class="cm">// function_map / loadDatapack</span>
 │  └─ <span class="dir">mcstd.h</span>            <span class="cm">// 内建函数声明（print_int）+ bool 宏定义</span>
+│  └─ <span class="dir">fsUtils.hpp</span>        <span class="cm">// 文件系统工具（namespace craftsim::fs_utils）</span>
 ├─ src/
 │  ├─ compiler/
 │  │  ├─ <span class="dir">main.cpp</span>        <span class="cm">// 编译器入口：libclang 解析 + AST 遍历</span>
 │  │  ├─ <span class="dir">lang.cpp</span>        <span class="cm">// AST 收集（collectChildrenCallback）与打印</span>
 │  │  └─ <span class="dir">compiler.cpp</span>    <span class="cm">// 代码生成核心（deal_cursor / deal_expr / 符号表）</span>
-│  └─ linker/
-│     ├─ <span class="dir">main.cpp</span>        <span class="cm">// 链接器入口：读取配置</span>
-│     └─ <span class="dir">linker.cpp</span>      <span class="cm">// 链接器核心：符号合并 / 编号重写 / 数据包组装</span>
+│  ├─ linker/
+│  │  ├─ <span class="dir">main.cpp</span>        <span class="cm">// 链接器入口：读取配置</span>
+│  │  └─ <span class="dir">linker.cpp</span>      <span class="cm">// 链接器核心：符号合并 / 编号重写 / 数据包组装</span>
+│  └─ sim/
+│     ├─ <span class="dir">main.cpp</span>        <span class="cm">// 模拟器入口：固定加载 example/test</span>
+│     ├─ <span class="dir">storage.cpp</span>     <span class="cm">// NBT / storage / scoreboard 读写</span>
+│     ├─ <span class="dir">function.cpp</span>    <span class="cm">// 分词 / 宏展开 / scoreboard+execute+function 命令</span>
+│     └─ <span class="dir">datapack.cpp</span>    <span class="cm">// 数据包加载</span>
 ├─ mcstd/
 │  ├─ <span class="dir">mcstd_symbols.json</span>  <span class="cm">// 内建库符号表</span>
 │  └─ mcstd_o/
@@ -1775,13 +1769,17 @@ build\craftlinker.exe example\setting.json
 ├─ third_party/json/
 │  └─ <span class="dir">json.hpp</span>          <span class="cm">// nlohmann/json 单头文件</span>
 ├─ example/
-│  ├─ <span class="dir">test.c</span>           <span class="cm">// 主测试文件（四则运算 + 函数调用 + 全局变量）</span>
-│  ├─ <span class="dir">test2.c</span>          <span class="cm">// 补充测试（比较运算 + 全局变量 g2 定义）</span>
-│  ├─ <span class="dir">if_test.c</span>        <span class="cm">// if 语句测试（classify 函数）</span>
+│  ├─ <span class="dir">test.c</span>           <span class="cm">// 基础示例（全局变量 + extern + 函数调用）</span>
+│  ├─ <span class="dir">test2.c</span>          <span class="cm">// 跨文件 extern 示例</span>
+│  ├─ <span class="dir">test_scope.c</span>     <span class="cm">// 块级作用域示例</span>
+│  ├─ <span class="dir">test_while.c</span>     <span class="cm">// 循环目标示例（当前编译报 unsupported cursor）</span>
+│  ├─ <span class="dir">test_for.c</span>       <span class="cm">// 循环目标示例（当前编译报 unsupported cursor）</span>
+│  ├─ <span class="dir">test_goto.c</span>      <span class="cm">// goto 相关示例</span>
+│  ├─ <span class="dir">test/</span>            <span class="cm">// 手写数据包，供 craftsim 读取</span>
 │  └─ <span class="dir">setting.json</span>     <span class="cm">// 链接配置（数据包名 + 链接文件列表）</span>
 ├─ <span class="dir">CMakeLists.txt</span>       <span class="cm">// 构建脚本</span>
 ├─ <span class="dir">design.md</span>           <span class="cm">// 六阶段架构演进设计文档</span>
-└─ <span class="dir">README.md</span>           <span class="cm">// 项目说明</span></pre>
+└─ <span class="dir">README.md</span>           <span class="cm">// 项目说明（实现状态以此为准）</span></pre>
   </div>
 </section>
 
@@ -1792,13 +1790,13 @@ build\craftlinker.exe example\setting.json
     <div class="timeline">
       <div class="ver done">
         <span class="v">V1.0 ✅</span>
-        <span class="desc">纯整数运算、函数调用、宏栈帧、<code>print_int</code>、符号表、多文件链接 —— 游戏内实测通过</span>
+        <span class="desc">纯整数运算、函数调用、宏栈帧、<code>print_int</code>、符号表、多文件链接 —— 2026-08 游戏内实测通过</span>
         <span class="mark">已完成</span>
       </div>
-      <div class="ver">
+      <div class="ver" style="border-left-color:var(--amber)">
         <span class="v">V2.0 🔄</span>
-        <span class="desc">控制流（<code>if/while/for</code>）、受限指针（无算术）、变长数组、与手写 mcfunction 混合构建、递归验证</span>
-        <span class="mark">当前开发中</span>
+        <span class="desc">控制流：<code>if/else</code> 已实现（<code>ifFlag</code> + <code>interrupted</code>）；<code>while/for</code>、受限指针、变长数组、混合构建、递归实测未开始</span>
+        <span class="mark">部分完成（2026-11）</span>
       </div>
       <div class="ver">
         <span class="v">V2.5</span>
@@ -1832,7 +1830,7 @@ build\craftlinker.exe example\setting.json
 <footer>
   <span class="glow">CraftLang</span><br>
   C → Minecraft 数据包编译器 · 深度技术文档<br>
-  用浏览器直接打开本 HTML 即可浏览 · 单文件，无需联网
+  单文件、全内联，可离线打开 · <a href="https://xlm321.dpdns.org/craftlang/" target="_blank" rel="noopener" style="color:var(--cyan);text-decoration:none">在线版本</a> 由 Cloudflare Worker 反代 Pages 提供
 </footer>
 
 </div><!-- .wrap -->

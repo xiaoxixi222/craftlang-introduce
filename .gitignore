@@ -1,0 +1,20 @@
+# Credentials and secrets
+.env
+.env.*
+!.env.example
+
+# Cloudflare Wrangler local cache (contains account_id / project metadata)
+.wrangler/
+worker/.wrangler/
+
+# WorkBuddy local workspace memory
+.workbuddy/
+
+# Local config backups (dev-sidecar config.json snapshots)
+cf-speedtest-hosts/backups/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.swp
+*.tmp

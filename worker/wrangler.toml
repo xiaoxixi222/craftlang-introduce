@@ -1,0 +1,10 @@
+name = "craftlang-path-proxy"
+main = "src/index.js"
+compatibility_date = "2026-11-20"
+
+# ACTIVE: target root domain. Root A record (192.0.2.1, proxied=true) added 2026-11-20.
+# One pattern only: matches /craftlang itself (301) and /craftlang/xxx.
+# /craftlang2 is rejected by the Worker guard with 404.
+[[routes]]
+pattern = "xlm321.dpdns.org/craftlang*"
+zone_id = "c4b6dc2c759d7a1ee004581be7322eb0"

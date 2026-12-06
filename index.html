@@ -437,6 +437,7 @@ footer .glow{
     <span>scoreboard</span><span>storage</span><span>宏函数</span><span>AST</span>
     <span>计分板</span><span>栈帧</span><span>链接器</span><span>extern</span>
     <span>print_int</span><span>functionSpace</span><span>tmp 临时量</span>
+    <span>goto/label</span><span>continuation</span>
   </div>
 </header>
 
@@ -479,13 +480,13 @@ footer .glow{
     <div class="fnode f-mid">
       <span class="fn">③ 中间产物</span>
       <div class="ft">📦 <span class="g">符号表 JSON</span> + <span class="g">半成品命令文件</span></div>
-      <div class="fd"><code>{name}_symbols.json</code>（函数/变量清单） + <code>{name}_o/function/*.mcfunction</code>（每条命令已生成，但编号是局部编号）</div>
+      <div class="fd"><code>{name}_symbols.json</code>（函数/变量/label 清单） + <code>{name}_o/function/*.mcfunction</code>（每条命令已生成，但编号是局部编号）</div>
     </div>
     <div class="arrow-down">▼</div>
     <div class="fnode f-link">
       <span class="fn">④ 链接器 craftlinker.exe</span>
       <div class="ft">🧩 合并符号 → 统一编号 → 替换占位符 → 组装数据包</div>
-      <div class="fd">代码位置：<code>src/linker/linker.cpp</code> — <code>linkFile()</code> 收集 → <code>dealFile()</code> 重写 → <code>link()</code> 组装</div>
+      <div class="fd">代码位置：<code>src/linker/linker.cpp</code> — <code>linkFile()</code> 收集 → <code>dealFile()</code> 重写（含 label 段解析）→ <code>link()</code> 组装</div>
     </div>
     <div class="arrow-down">▼</div>
     <div class="fnode f-out">
@@ -541,18 +542,20 @@ main()
   ├─ visitCursorRecursive(rootCursor, 0)          <span class="cm">// lang.cpp:42 — 先序遍历 AST，打印结构</span>
   │   ├─ printSpelling(cursor)                    <span class="cm">// lang.cpp:34 — 打印节点名称</span>
   │   └─ getChildCursors(cursor)                  <span class="cm">// lang.cpp:30 — 从哈希表取子节点</span>
-  └─ compile(rootCursor)                          <span class="cm">// compiler.cpp:739 — 代码生成入口</span>
+  └─ compile(rootCursor)                          <span class="cm">// compiler.cpp:840 — 代码生成入口</span>
       ├─ fs::remove_all / create_directories       <span class="cm">// 清理 + 创建输出目录</span>
-      └─ deal_cursor(rootCursor)                   <span class="cm">// compiler.cpp:441 — ★ 核心分发函数 ★</span>
+      └─ deal_cursor(rootCursor)                   <span class="cm">// compiler.cpp:487 — ★ 核心分发函数 ★</span>
 
 <span class="cm">═══ compiler.cpp — 核心代码生成 ═══</span>
 deal_cursor(cursor)                                <span class="cm">// ★ 语句级分发：一个巨型 switch(CXCursorKind)</span>
-  ├─ case CXCursor_TranslationUnit:               <span class="cm">// 根节点 — 遍历子节点 + 写入 start.mcfunction + 符号表</span>
+  ├─ case CXCursor_TranslationUnit:               <span class="cm">// 根节点 — 遍历子节点 + 写 start.mcfunction + 三类符号表</span>
   │   └─ deal_cursor(child)  【递归】              <span class="cm">// 遍历所有子节点</span>
   ├─ case CXCursor_FunctionDecl:                  <span class="cm">// 函数声明/定义 — 登记符号表 + 编译函数体</span>
   │   ├─ functionMap[inside_name] = Function{...} <span class="cm">// 登记函数</span>
+  │   ├─ labelToLabelMap.clear()                  <span class="cm">// label 是函数局部作用域</span>
   │   ├─ initVar / setConstToVar                  <span class="cm">// 参数绑定</span>
   │   ├─ deal_cursor(child)  【递归】              <span class="cm">// 遍历函数体内每条语句</span>
+  │   ├─ 追加 interrupted = 2 + return 0          <span class="cm">// 函数隐式收尾</span>
   │   └─ 写入 .f.{N}.f..mcfunction                <span class="cm">// 输出函数文件</span>
   ├─ case CXCursor_DeclStmt:                      <span class="cm">// 声明语句块 — 透传子节点</span>
   │   └─ deal_cursor(child)  【递归】
@@ -570,18 +573,26 @@ deal_cursor(cursor)                                <span class="cm">// ★ 语�
   │   │   └─ deal_expr(expr)  【递归】
   │   ├─ initVar("return", ...)                   <span class="cm">// 初始化返回值计分板</span>
   │   └─ setVarToVar("return", tmp, ...)          <span class="cm">// 写入返回值</span>
-  ├─ case CXCursor_IfStmt:                        <span class="cm">// if 语句（开发中）</span>
+  ├─ case CXCursor_IfStmt:                        <span class="cm">// if 语句（continuation 模型）</span>
   │   ├─ start_deal_expr(condition)               <span class="cm">// 求值条件</span>
   │   │   └─ deal_expr(expr)  【递归】
-  │   ├─ deal_cursor(then)  【递归】               <span class="cm">// 编译 then 分支到独立文件</span>
-  │   └─ deal_cursor(else)  【递归】               <span class="cm">// 编译 else 分支到独立文件</span>
+  │   ├─ deal_cursor(then)  【递归】               <span class="cm">// then 分支 → 独立函数</span>
+  │   ├─ deal_cursor(else)  【递归】               <span class="cm">// else 分支 → 独立函数（可选）</span>
+  │   └─ 切到 continuation 文件                    <span class="cm">// if 之后的代码继续写进新函数</span>
+  ├─ case CXCursor_LabelStmt:                     <span class="cm">// label — 把函数切成段</span>
+  │   ├─ 旧段尾调用 .l.{n}.l. + return 0
+  │   ├─ 新段 .f.{N}.f._{M} + 登记 labelToLabelMap/labelList
+  │   └─ deal_cursor(child)  【递归】               <span class="cm">// label 后的代码进入新段</span>
+  ├─ case CXCursor_GotoStmt:                      <span class="cm">// goto — 尾调用目标 label 段</span>
+  │   └─ 尾调用 .l.{n}.l. + return 0
+  ├─ case CXCursor_NullStmt:                      <span class="cm">// 空语句 ; — 直接忽略</span>
   └─ case default:                                <span class="cm">// 表达式语句（CallExpr / BinaryOperator 等）</span>
       └─ start_deal_expr(cursor)                  <span class="cm">// 表达式语句：求值并丢弃结果</span>
           └─ deal_expr(expr)  【递归】             <span class="cm">// ★ 表达式级分发</span>
 
 <span class="cm">═══ deal_expr — 表达式级分发 ═══</span>
-start_deal_expr(expr)                             <span class="cm">// compiler.cpp:200 — 表达式求值入口（重置 tmp_counter）</span>
-  └─ deal_expr(expr)                              <span class="cm">// compiler.cpp:206 — ★ 表达式级分发：又一个巨型 switch</span>
+start_deal_expr(expr)                             <span class="cm">// compiler.cpp:243 — 表达式求值入口（重置 tmp_counter）</span>
+  └─ deal_expr(expr)                              <span class="cm">// compiler.cpp:249 — ★ 表达式级分发：又一个巨型 switch</span>
       ├─ case CXCursor_IntegerLiteral:            <span class="cm">// 整数常量 42</span>
       │   ├─ initVar(tmp)                         <span class="cm">// 创建临时量</span>
       │   └─ setConstToVar(tmp, "42")             <span class="cm">// 写入常量值</span>
@@ -595,7 +606,7 @@ start_deal_expr(expr)                             <span class="cm">// compiler.c
       │   └─ deal_expr(child)  【递归】            <span class="cm">// 透传子节点</span>
       ├─ case CXCursor_BinaryOperator:            <span class="cm">// 二元运算符（赋值 / 算术 / 比较）</span>
       │   ├─ IF 是赋值类运算符:                     <span class="cm">// 走左值路径</span>
-      │   │   ├─ deal_lvalue(left)                <span class="cm">// compiler.cpp:168 — 解析左值，获取目标计分板名</span>
+      │   │   ├─ deal_lvalue(left)                <span class="cm">// compiler.cpp:211 — 解析左值，获取目标计分板名</span>
       │   │   │   ├─ case CXCursor_DeclRefExpr → 查符号表
       │   │   │   └─ case CXCursor_ParenExpr → 透传
       │   │   ├─ deal_expr(right)  【递归】        <span class="cm">// 求值右值</span>
@@ -657,51 +668,63 @@ start_deal_expr(expr)                             <span class="cm">// compiler.c
       <tr><th style="width:200px">函数</th><th>代码位置</th><th>被谁调用</th><th>作用</th></tr>
       <tr>
         <td><code>addCommand(cmd)</code></td>
-        <td><code>compiler.cpp:155</code></td>
+        <td><code>compiler.cpp:198</code></td>
         <td>deal_cursor / deal_expr 中几乎所有生成命令的地方</td>
         <td>统一命令写入入口：<span class="c">自动区分全局/函数上下文</span>，替换 <code>?(space)</code>，写入对应的 <code>current_content</code> 或 <code>startFunctionContent</code></td>
       </tr>
       <tr>
         <td><code>initVar(name, type)</code></td>
-        <td><code>compiler.cpp:83</code></td>
+        <td><code>compiler.cpp:111</code></td>
         <td>deal_cursor / deal_expr</td>
         <td>创建计分板目标：<code>scoreboard objectives remove</code> + <code>add</code>。目前只支持 Int 类型</td>
       </tr>
       <tr>
         <td><code>setVarToVar(dst, src, type)</code></td>
-        <td><code>compiler.cpp:103</code></td>
+        <td><code>compiler.cpp:131</code></td>
         <td>deal_cursor / deal_expr</td>
         <td>生成 <code>scoreboard players operation ... = ...</code> 命令</td>
       </tr>
       <tr>
         <td><code>setConstToVar(dst, value, type)</code></td>
-        <td><code>compiler.cpp:121</code></td>
+        <td><code>compiler.cpp:149</code></td>
         <td>deal_cursor / deal_expr</td>
         <td>生成 <code>scoreboard players set ... {value}</code> 命令</td>
       </tr>
       <tr>
         <td><code>find_var(name)</code></td>
-        <td><code>compiler.cpp:139</code></td>
+        <td><code>compiler.cpp:182</code></td>
         <td>deal_expr / deal_lvalue</td>
         <td><span class="c">先查 localVarsToInt，再查 globalVarsToInt</span>。找不到抛异常</td>
       </tr>
       <tr>
         <td><code>deal_lvalue(cursor)</code></td>
-        <td><code>compiler.cpp:168</code></td>
+        <td><code>compiler.cpp:211</code></td>
         <td>deal_expr（赋值类运算符）</td>
         <td>从 AST 节点提取左值（计分板目标名）。目前只处理 DeclRefExpr 和 ParenExpr</td>
       </tr>
       <tr>
         <td><code>replaceAll(str, from, to)</code></td>
-        <td><code>compiler.cpp:52</code></td>
+        <td><code>compiler.cpp:64</code></td>
         <td>addCommand / linker</td>
         <td>字符串全局替换。链接器用此函数做编号重写</td>
       </tr>
       <tr>
         <td><code>addDollarPrefix(text)</code></td>
-        <td><code>compiler.cpp:65</code></td>
+        <td><code>compiler.cpp:93</code></td>
         <td>deal_cursor（输出文件时）</td>
         <td>逐行扫描：含 <code>$</code> 的行自动加 <code>$</code> 前缀变成宏指令</td>
+      </tr>
+      <tr>
+        <td><code>flashFunctionCurrentContent()</code></td>
+        <td><code>compiler.cpp:77</code></td>
+        <td>函数体、if 分支、continuation、label 段编译完时</td>
+        <td>把 <code>current_content</code> 加宏前缀后写入 <code>current_file</code>，统一所有分段产物的落盘逻辑</td>
+      </tr>
+      <tr>
+        <td><code>interruptedHandle(index)</code></td>
+        <td><code>compiler.cpp:56</code></td>
+        <td>if 分支/else 调用之后</td>
+        <td>返回两段固定命令：清理 <code>interrupted = 1</code>；非 0 时 <code>return 0</code>，让 return 逐层冒泡</td>
       </tr>
       <tr>
         <td><code>getChildCursors(cursor)</code></td>
@@ -714,7 +737,7 @@ start_deal_expr(expr)                             <span class="cm">// compiler.c
 
   <div class="card">
     <h3><span class="dot dc"></span>2.4 全局状态变量：编译器的「工作内存」</h3>
-    <p class="tip">以下全局变量在 <code>compiler.cpp:29-48</code> 定义，是整个编译器的<span class="c">共享状态</span>。所有函数都通过读写这些变量来协作。</p>
+    <p class="tip">以下全局变量在 <code>compiler.cpp:29-51</code> 定义，是整个编译器的<span class="c">共享状态</span>。所有函数都通过读写这些变量来协作。</p>
     <table>
       <tr><th style="width:240px">变量</th><th>类型</th><th>作用</th></tr>
       <tr>
@@ -726,6 +749,21 @@ start_deal_expr(expr)                             <span class="cm">// compiler.c
         <td><code>functionCounter</code></td>
         <td><code>int</code></td>
         <td>函数编号计数器，每遇到一个 FunctionDecl 递增</td>
+      </tr>
+      <tr>
+        <td><code>labelToLabelMap</code></td>
+        <td><code>map&lt;string, Label&gt;</code></td>
+        <td><span class="c">当前函数的 label 表</span>：label 名 → <code>Label{name, number, function_name}</code>。进入新函数时清空</td>
+      </tr>
+      <tr>
+        <td><code>labelList</code></td>
+        <td><code>vector&lt;Label&gt;</code></td>
+        <td><span class="c">整个文件的 label 清单</span>，最终序列化进 <code>*_symbols.json</code> 的 <code>label</code> 数组</td>
+      </tr>
+      <tr>
+        <td><code>labelCounter</code></td>
+        <td><code>int</code></td>
+        <td>label 编号计数器，按文件内出现顺序分配 <code>.l.{n}.l.</code> 的 <code>n</code></td>
       </tr>
       <tr>
         <td><code>current_content</code></td>
@@ -780,7 +818,7 @@ start_deal_expr(expr)                             <span class="cm">// compiler.c
       <tr>
         <td><code>childrenFunctionCounter</code></td>
         <td><code>int</code></td>
-        <td>if 语句子函数编号计数器，用于给 then/else 分支文件命名</td>
+        <td>if 语句子函数编号计数器，用于给 then/else/continuation 与 label 段函数命名</td>
       </tr>
       <tr>
         <td><code>symbols</code></td>
@@ -803,7 +841,7 @@ start_deal_expr(expr)                             <span class="cm">// compiler.c
       <tr>
         <td><code>dealFile(file)</code></td>
         <td><code>linker.cpp:102</code></td>
-        <td>读入一个编译产物目录，逐一替换 <code>.f.N.f.</code> → 全局编号、<code>.g.N.g.</code> → 全局编号、<code>..name..</code> → 真实数据包名，复制到最终输出目录</td>
+        <td>读入一个编译产物目录，逐一替换 <code>.f.N.f.</code> → 全局编号、<code>.g.N.g.</code> → 全局编号、<code>..name..</code> → 真实数据包名；并先把 label 段函数名解析成全局名，再替换 <code>.l.N.l.</code>，复制到最终输出目录</td>
       </tr>
       <tr>
         <td><code>link()</code></td>
@@ -824,6 +862,10 @@ start_deal_expr(expr)                             <span class="cm">// compiler.c
     <p class="tip" style="margin-top:12px">
       <span class="c">为什么分两阶段</span>：<code>linkFile</code> 先跑完所有文件收集符号，得到全局唯一编号后，
       <code>dealFile</code> 再跑一遍做替换。如果边收集边替换，遇到 extern 还没被定义的情况就没法处理了。
+    </p>
+    <p class="tip" style="margin-top:8px">
+      <span class="c">label 是文件内符号</span>：label 只在所属函数内有效，不参与跨文件合并；因此 <code>linkFile</code> 不收集 label，
+      而是由 <code>dealFile</code> 读取当前文件的 <code>label</code> 数组，在替换函数编号的同时解析 label 段名。
     </p>
   </div>
 
@@ -877,15 +919,18 @@ link()
   │     linkFile(json) ──→ 读入 *_symbols.json
   │       └── collectCategory("function", ...) ──→ functionMap[name] = globalNumber
   │       └── collectCategory("global", ...) ──→ globalMap[name] = globalNumber
+  │       └── label 数组不合并 ──→ 留给本文件的 dealFile 解析
   │
   ├── 检查 extern 完整性 ──→ functionDefined / globalDefined
   │
   └── FOR EACH linkFile:
         dealFile(json) ──→ 读入 *_symbols.json + *_o/ 目录
           ├── 建立 local→global 映射表 (functionDealMap / globalDealMap)
+          ├── 解析 label 数组 → labelDealList[".l.N.l."] = 最终段函数名
           ├── FOR EACH .mcfunction in *_o/function/:
           │     replaceAll(content, ".f.{local}.f.", to_string(global))  ──→ 重写函数编号
           │     replaceAll(content, ".g.{local}.g.", to_string(global))  ──→ 重写全局编号
+          │     replaceAll(content, ".l.{N}.l.", 段函数名)               ──→ 解析 label 跳转
           │     replaceAll(content, "..name..", config.name)             ──→ 替换数据包名
           │     写入 output/{name}/data/{name}/function/{重写后文件名}.mcfunction
           └── start 文件合并到 startContext
@@ -943,6 +988,7 @@ CXTranslationUnit unit = clang_parseTranslationUnit(
     <h3><span class="dot dc"></span>3.4 第四步：代码生成</h3>
     <p class="tip">入口：<code>compile(CXCursor root_cursor)</code> → <code>deal_cursor(root_cursor)</code>。</p>
     <p class="tip"><code>deal_cursor</code> 是一个<span class="c">巨型 switch</span>，根据 <code>CXCursorKind</code> 分发到不同处理逻辑。
+      其中 <code>IfStmt</code>、<code>LabelStmt</code> 会切换 <code>current_file</code>，把后续代码写进分支/continuation/段函数。
       下面 §4 和 §5 会逐一展开每种语句和表达式的翻译细节。</p>
   </div>
 </section>
@@ -954,7 +1000,7 @@ CXTranslationUnit unit = clang_parseTranslationUnit(
 
   <div class="card">
     <h3><span class="dot dc"></span>4.1 TranslationUnit（根节点）</h3>
-    <p class="tip">代码位置：<code>compiler.cpp:447-484</code></p>
+    <p class="tip">代码位置：<code>compiler.cpp:493-536</code></p>
     <table>
       <tr><th style="width:140px">触发条件</th><th>生成逻辑</th></tr>
       <tr>
@@ -962,8 +1008,8 @@ CXTranslationUnit unit = clang_parseTranslationUnit(
         <td>
           ① 将 <code>current_function.name</code> 设为 <code>"Global"</code> —— 此时所有语句都在全局上下文<br>
           ② 遍历所有子节点，逐个调用 <code>deal_cursor(child)</code>（函数声明、全局变量声明等）<br>
-          ③ 全部遍历完后，把 <code>startFunctionContent</code> 写入 <code>start.mcfunction</code><br>
-          ④ 把 <code>globalVarsToInt</code> 和 <code>functionMap</code> 序列化为 JSON 写入符号表文件
+          ③ 全部遍历完后，用 <code>flashFunctionCurrentContent()</code> 把 <code>startFunctionContent</code> 写入 <code>start.mcfunction</code><br>
+          ④ 把 <code>globalVarsToInt</code>、<code>functionMap</code>、<code>labelList</code> 序列化为 <code>Global</code>/<code>function</code>/<code>label</code> 三类符号表
         </td>
       </tr>
     </table>
@@ -975,7 +1021,7 @@ CXTranslationUnit unit = clang_parseTranslationUnit(
 
   <div class="card">
     <h3><span class="dot dc"></span>4.2 FunctionDecl（函数声明/定义）</h3>
-    <p class="tip">代码位置：<code>compiler.cpp:486-571</code></p>
+    <p class="tip">代码位置：<code>compiler.cpp:537-678</code></p>
     <table>
       <tr><th style="width:160px">步骤</th><th>详细操作</th></tr>
       <tr>
@@ -998,8 +1044,13 @@ CXTranslationUnit unit = clang_parseTranslationUnit(
         所有命令收集到 <code>current_content</code>。</td>
       </tr>
       <tr>
-        <td>⑤ 输出文件</td>
-        <td>写入 <code>.f.{number}.f..mcfunction</code>，文件名含内部编号，链接器会替换为全局编号。</td>
+        <td>⑤ 隐式收尾</td>
+        <td>函数体末尾统一追加 <code>scoreboard players set &lt;name&gt; interrupted 2</code> + <code>return 0</code>，
+        让「执行到函数末尾」也走与 <code>return</code> 相同的中断协议。</td>
+      </tr>
+      <tr>
+        <td>⑥ 输出文件</td>
+        <td>用 <code>flashFunctionCurrentContent()</code> 写入 <code>.f.{number}.f..mcfunction</code>，文件名含内部编号，链接器会替换为全局编号。</td>
       </tr>
     </table>
     <p class="tip" style="margin-top:10px">
@@ -1010,7 +1061,7 @@ CXTranslationUnit unit = clang_parseTranslationUnit(
 
   <div class="card">
     <h3><span class="dot dc"></span>4.3 VarDecl（变量声明）</h3>
-    <p class="tip">代码位置：<code>compiler.cpp:582-631</code></p>
+    <p class="tip">代码位置：<code>compiler.cpp:629-679</code></p>
     <table>
       <tr><th style="width:160px">场景</th><th>生成逻辑</th></tr>
       <tr>
@@ -1039,19 +1090,19 @@ CXTranslationUnit unit = clang_parseTranslationUnit(
 
   <div class="card">
     <h3><span class="dot dc"></span>4.4 DeclStmt（声明语句块）</h3>
-    <p class="tip">代码位置：<code>compiler.cpp:573-580</code></p>
+    <p class="tip">代码位置：<code>compiler.cpp:620-628</code></p>
     <p class="tip">简单透传——遍历子节点（通常是 <code>VarDecl</code>），逐个调用 <code>deal_cursor</code>。本身不生成任何命令。</p>
   </div>
 
   <div class="card">
     <h3><span class="dot dc"></span>4.5 CompoundStmt（复合语句 / 大括号块）</h3>
-    <p class="tip">代码位置：<code>compiler.cpp:663-669</code></p>
+    <p class="tip">代码位置：<code>compiler.cpp:712-721</code></p>
     <p class="tip">同样简单透传——遍历子节点调用 <code>deal_cursor</code>。这是函数体和 <code>{}</code> 块的通用处理。</p>
   </div>
 
   <div class="card">
     <h3><span class="dot dc"></span>4.6 ReturnStmt（返回语句）</h3>
-    <p class="tip">代码位置：<code>compiler.cpp:633-661</code></p>
+    <p class="tip">代码位置：<code>compiler.cpp:680-711</code></p>
     <table>
       <tr><th style="width:140px">返回类型</th><th>生成命令</th></tr>
       <tr>
@@ -1076,15 +1127,53 @@ CXTranslationUnit unit = clang_parseTranslationUnit(
 
   <div class="card">
     <h3><span class="dot dc"></span>4.7 表达式语句（默认分支）</h3>
-    <p class="tip">代码位置：<code>compiler.cpp:726-735</code></p>
+    <p class="tip">代码位置：<code>compiler.cpp:824-837</code></p>
     <p class="tip">
       当 cursor 不是以上任何一种时，检查是否在 <code>exprStatementKinds</code> 列表中。
       如果是，调用 <code>start_deal_expr</code> 求值表达式，<span class="a">丢弃结果</span>（副作用已通过计分板命令生效）。
       如果不是，<span class="r">抛出 runtime_error</span>，打印不支持的节点类型。
     </p>
     <p class="tip" style="margin-top:8px">
+      单独的 <code>CXCursor_NullStmt</code>（代码里的 <code>;</code>）不生成任何命令，直接忽略；常见于 <code>label:;</code> 这种空标签语句。
+    </p>
+    <p class="tip" style="margin-top:8px">
       <code>exprStatementKinds = {CallExpr, BinaryOperator, CompoundAssignOperator, ParenExpr}</code>
       —— 这些都是可以作为语句出现的表达式类型。
+    </p>
+  </div>
+
+  <div class="card">
+    <h3><span class="dot dc"></span>4.8 IfStmt（if/else，continuation 模型）</h3>
+    <p class="tip">代码位置：<code>compiler.cpp:722-777</code>。详细机制见 <a href="#if-section" style="color:var(--cyan)">§8</a>，这里只列生成轮廓。</p>
+    <table>
+      <tr><th style="width:170px">阶段</th><th>生成逻辑</th></tr>
+      <tr><td>① 求值条件</td><td><code>start_deal_expr(condition)</code>，结果存入临时量</td></tr>
+      <tr><td>② 分配函数</td><td>then 用 <code>_M</code>，continuation 用 <code>_M+1</code>；有 else 时再用 <code>_M+2</code>（<code>M</code> 来自 <code>childrenFunctionCounter</code>）</td></tr>
+      <tr><td>③ 父函数分发</td><td><code>ifFlag = 0</code> → 条件为 1 调用 then → then 未正常走完（<code>ifFlag == 0</code>）调用 else → 最后 <code>ifFlag == 0</code> 调用 continuation</td></tr>
+      <tr><td>④ 分支收尾</td><td>正常结束先尾调用 continuation，再置 <code>ifFlag = 1</code>；随后函数隐式收尾 <code>interrupted = 2</code> + <code>return 0</code></td></tr>
+      <tr><td>⑤ 切换文件</td><td>父函数文件到此结束，<code>current_file</code> 改为 continuation，if 之后的语句继续写进 continuation</td></tr>
+    </table>
+  </div>
+
+  <div class="card">
+    <h3><span class="dot dc"></span>4.9 LabelStmt / GotoStmt（label 分段）</h3>
+    <p class="tip">代码位置：<code>compiler.cpp:778-820</code>。label 不是「同一函数内的行号」，而是把代码切成独立段函数。</p>
+    <table>
+      <tr><th style="width:170px">语句</th><th>生成逻辑</th></tr>
+      <tr>
+        <td><code>label:</code></td>
+        <td>旧段末尾追加：保存 <code>functionSpace</code> 到 storage → <code>function &lt;name&gt;:.l.{n}.l. with storage &lt;name&gt;</code> → <code>return 0</code>；<br>
+        然后新开段函数 <code>.f.{父}.f._{M}</code>，把 label 名 → 段函数的映射写入 <code>labelToLabelMap</code> 和 <code>labelList</code>。</td>
+      </tr>
+      <tr>
+        <td><code>goto label;</code></td>
+        <td>生成与 label 处相同的三行，尾调用 <code>.l.{n}.l.</code> 后 <code>return 0</code>。<br>
+        前向 goto 先占 <code>n</code>，等真正遇到 label 后再补上段函数名。</td>
+      </tr>
+    </table>
+    <p class="tip" style="margin-top:8px">
+      label 只在当前函数内有效：进入新函数时 <code>labelToLabelMap</code> 清空，但 <code>labelList</code> 按文件累积。
+      <code>.l.{n}.l.</code> 里的 <code>n</code> 是文件内编号，最终由链接器解析成全局函数名。
     </p>
   </div>
 </section>
@@ -1271,7 +1360,7 @@ CXTranslationUnit unit = clang_parseTranslationUnit(
 
   <div class="card">
     <h3><span class="dot dm"></span>5.9 deal_lvalue（左值解析）</h3>
-    <p class="tip">代码位置：<code>compiler.cpp:168-199</code></p>
+    <p class="tip">代码位置：<code>compiler.cpp:211-242</code></p>
     <p class="tip">
       赋值语句需要知道「往哪里写」，<code>deal_lvalue</code> 从 AST 节点中提取目标计分板名。
       <code>DeclRefExpr</code> → 查符号表拿 <code>var.objective</code>；
@@ -1318,8 +1407,8 @@ CXTranslationUnit unit = clang_parseTranslationUnit(
     <p class="tip">每个 <code>.c</code> 文件编译后生成两个产物：</p>
     <table>
       <tr><th style="width:200px">产物</th><th>内容</th></tr>
-      <tr><td><code>{name}_symbols.json</code></td><td>JSON 格式的符号表：<code>{"Global": [{name, number, isExtern}, ...], "function": [{name, number, isExtern}, ...]}</code></td></tr>
-      <tr><td><code>{name}_o/function/</code></td><td>命令文件目录：<code>start.mcfunction</code> + <code>.f.{N}.f..mcfunction</code> 等。文件名含局部编号，内容含占位符。</td></tr>
+      <tr><td><code>{name}_symbols.json</code></td><td>JSON 格式的符号表：<code>{"Global": [{name, number, isExtern}, ...], "function": [{name, number, isExtern}, ...], "label": [{number, function}, ...]}</code></td></tr>
+      <tr><td><code>{name}_o/function/</code></td><td>命令文件目录：<code>start.mcfunction</code> + <code>.f.{N}.f..mcfunction</code> + <code>.f.{N}.f._{M}.mcfunction</code>（分支/continuation/label 段）。文件名含局部编号，内容含占位符。</td></tr>
       <tr><td><code>{name}_o/other/</code></td><td>其他资源文件（如内建库的 <code>minecraft/tags/function/load.json</code>）</td></tr>
     </table>
     <p class="tip" style="margin-top:8px">
@@ -1355,14 +1444,19 @@ CXTranslationUnit unit = clang_parseTranslationUnit(
     <h3><span class="dot dg"></span>7.4 链接阶段三：重写编号（dealFile）</h3>
     <p class="tip">代码位置：<code>src/linker/linker.cpp:102-231</code></p>
     <p class="tip">
-      对每个编译产物，做三件事：
+      对每个编译产物，做四件事：
     </p>
     <table>
       <tr><th>替换目标</th><th>替换方式</th></tr>
       <tr><td><code>.f.{N}.f.</code> → 全局编号</td><td><code>replaceAll(content, ".f." + to_string(local) + ".f.", to_string(global))</code></td></tr>
       <tr><td><code>.g.{N}.g.</code> → 全局编号</td><td><code>replaceAll(content, ".g." + to_string(local) + ".g.", to_string(global))</code></td></tr>
+      <tr><td><code>.l.{N}.l.</code> → label 段函数</td><td>先从 <code>symbols["label"]</code> 取出段函数占位名（如 <code>.f.1.f._4</code>），用 <code>functionDealMap</code> 把它解析成全局名（如 <code>42_4</code>），再替换 <code>.l.0.l.</code> 等占位符</td></tr>
       <tr><td><code>..name..</code> → 真实数据包名</td><td><code>replaceAll(content, "..name..", config.name)</code></td></tr>
     </table>
+    <p class="tip" style="margin-top:8px">
+      <span class="c">顺序很重要</span>：label 的目标本身就是一个函数名，里面还含 <code>.f.{父}.f.</code> 占位符，
+      所以必须先把函数编号替换完，得到最终段函数名，再去替换 <code>.l.{N}.l.</code>。反过来做会漏掉段函数后缀 <code>_{M}</code>。
+    </p>
     <p class="tip" style="margin-top:8px">
       <span class="c">注意</span>：<code>?(space)</code> 占位符在编译器阶段已经替换完毕（<code>addCommand</code> 函数内部处理），链接器不需要处理。
     </p>
@@ -1402,24 +1496,31 @@ CXTranslationUnit unit = clang_parseTranslationUnit(
       <span class="c">mcstd</span> 提供了 <code>print_int</code> 内建函数（<span class="a">必须包含</span>，否则 print_int 报未定义 extern）。
       链接器把四份符号表合并，<code>g2</code> 在 test.c 中 extern、test2.c 中定义，链接器检查通过后分配统一编号。
     </p>
+    <p class="tip" style="margin-top:8px">
+      <span class="c">goto/label 示例</span>：<code>example/test_goto.c</code> 演示带条件的后向跳转；
+      <code>example/test_goto_if.c</code> 覆盖 label 位于 if/else 内部、goto 跳进 if 体、连续 label、嵌套 if 等场景。
+      这两个示例单独编译验证，不在默认 <code>setting.json</code> 的链接列表里。
+    </p>
   </div>
 </section>
 
-<!-- ══════════════ §8 If 语句 ══════════════ -->
+<!-- ══════════════ §8 控制流 ══════════════ -->
 <section id="if-section">
-  <h2><span class="num am">8</span>If 语句 — 控制流已打通</h2>
-  <p class="tip"><code>if/else</code> 是 V2.0 控制流里<span class="g">第一个完整落地</span>的功能：条件跳转、分支调用、分支合并、return 穿透全部已实现并接入运行时。核心机制是两个全局标记 <code>ifFlag</code> 与 <code>interrupted</code>。</p>
+  <h2><span class="num am">8</span>If 与 goto/label — 控制流已打通</h2>
+  <p class="tip"><code>if/else</code> 与 <code>goto/label</code> 是 V2.0 控制流里已落地的两项功能。核心机制从「分支函数二选一」升级为「continuation 尾调用」与「label 分段尾调用」；<code>interrupted</code> 继续负责 <code>return</code> 穿透。</p>
 
   <div class="status-grid">
     <div class="card status good">
-      <h3>✅ 已打通的环节 <span class="mini">代码已有</span></h3>
+      <h3>✅ 已打通 <span class="mini">代码已有</span></h3>
       <ul>
         <li>条件求值：<code>start_deal_expr(condition)</code> 的结果存入临时量 <code>?(space)_tmp_N</code></li>
-        <li>then / else 各编译为独立分支文件 <code>.f.{N}.f._{M}.mcfunction</code></li>
-        <li>条件跳转：<code>execute if score ... matches 1 run function ... with storage</code></li>
-        <li>分支传上下文：通过 <code>with storage</code> 让分支继承父函数的 <code>functionSpace</code></li>
-        <li>分支合并：then 末尾置 <code>ifFlag = 1</code>，父函数据此决定是否执行 else</li>
-        <li>return 穿透：两个 <code>interruptedHandle</code> 让分支里的 return 继续向上退出</li>
+        <li>then / else / continuation 各自编译为独立函数</li>
+        <li>分支正常结束：先尾调用 continuation，再置 <code>ifFlag = 1</code></li>
+        <li>父函数只在 <code>ifFlag == 0</code> 时补调 else / continuation，避免重复执行</li>
+        <li>label 切段：旧段尾调用 <code>.l.{n}.l.</code>，label 后的代码进入新段函数</li>
+        <li>goto 支持前向/后向跳转，也支持跳进 if/else 体（见 <code>test_goto_if.c</code>）</li>
+        <li>链接器按 label 符号解析段函数名，再替换 <code>.l.{n}.l.</code></li>
+        <li>return 穿透：<code>interruptedHandle</code> 让分支/continuation/label 段里的 return 继续向上退出</li>
       </ul>
     </div>
     <div class="card status warn">
@@ -1434,30 +1535,41 @@ CXTranslationUnit unit = clang_parseTranslationUnit(
   </div>
 
   <div class="card" style="margin-top:18px">
-    <h3><span class="dot dm"></span>8.1 ifFlag：分支如何二选一并重新汇合</h3>
-    <p class="tip">父函数先把 <code>ifFlag</code> 清零，再把条件临时量和栈帧号通过 <code>with storage</code> 交给 then 分支；then 分支正常跑完时把 <code>ifFlag</code> 置 1，父函数据此跳过 else。对应 <code>compiler.cpp:699-753</code>：</p>
-<pre class="code"><code><span class="cm"># ═══ 父函数：分发 then / else ═══</span>
+    <h3><span class="dot dm"></span>8.1 continuation：if 之后的代码去哪了</h3>
+    <p class="tip">父函数不再保存 if 后面的语句。编译 <code>if</code> 时，编译器先分配 then 分支和 continuation 两个函数编号；有 else 时再分配 else。父函数只负责条件分发，if 之后的代码全部写进 continuation。对应 <code>compiler.cpp:722-777</code>：</p>
+<pre class="code"><code><span class="cm"># ═══ 父函数：只做分发，随后切到 continuation ═══</span>
 scoreboard players set craftlang ifFlag 0
-<span class="cm"># 把当前栈帧号同步进 storage，供分支宏展开使用</span>
 execute store result storage craftlang functionSpace int 1 run scoreboard players get craftlang functionSpace
-<span class="cm"># 条件为 1 → 调用 then 分支，继承父函数 storage</span>
+<span class="cm"># 条件为 1 → 调用 then</span>
 execute if score craftlang ?(space)_tmp_0 matches 1 run function craftlang:.f.1.f._0 with storage craftlang
-<span class="cm"># （有 else 时）then 把 ifFlag 置 1，这里只在 ifFlag 仍为 0 时调用 else</span>
+execute if score craftlang interrupted matches 1 run scoreboard players set craftlang interrupted 0
+execute unless score craftlang interrupted matches 0 run return 0
+<span class="cm"># （有 else 时）then 未正常走完 → 调用 else</span>
+execute if score craftlang ifFlag matches 0 run function craftlang:.f.1.f._2 with storage craftlang
+execute if score craftlang interrupted matches 1 run scoreboard players set craftlang interrupted 0
+execute unless score craftlang interrupted matches 0 run return 0
+<span class="cm"># 仍没有分支走完 → 直接进入 continuation</span>
 execute if score craftlang ifFlag matches 0 run function craftlang:.f.1.f._1 with storage craftlang
 
-<span class="cm"># ═══ then 分支文件 .f.1.f._0.mcfunction ═══</span>
-<span class="cm"># ...分支内的语句命令...</span>
-scoreboard players set craftlang ifFlag 1   <span class="cm"># 成功走完 → 标记，父函数跳过 else</span></code></pre>
+<span class="cm"># ═══ then 分支 .f.1.f._0.mcfunction ═══</span>
+<span class="cm"># ...分支内的语句...</span>
+execute store result storage craftlang functionSpace int 1 run scoreboard players get craftlang functionSpace
+function craftlang:.f.1.f._1 with storage craftlang   <span class="cm"># 尾调用 continuation</span>
+scoreboard players set craftlang ifFlag 1             <span class="cm"># 标记：分支已正常走完</span>
+
+<span class="cm"># ═══ continuation .f.1.f._1.mcfunction ═══</span>
+<span class="cm"># ...if 之后的语句（含后续 if 的分发）都写在这里...</span></code></pre>
     <div class="glow-box">
-      <span class="c">⚡ 为什么用 ifFlag 而不是直接 else</span>：分支是<u>独立 mcfunction</u>，父函数无法在「调用返回后」可靠地知道分支是否正常结束（分支里可能 <code>return</code> 提前退出）。
-      <code>ifFlag</code> 作为跨函数的共享标记，让「是否需要走 else」在分支结束后仍可判定。
+      <span class="c">⚡ 为什么需要 continuation</span>：Minecraft 的 <code>function</code> 调用没有「返回到父函数某一行继续执行」的控制流。
+      把 if 之后的代码单独放进 continuation，再让分支末尾尾调用它，就能让「分支结束后继续往下走」在函数调用模型里成立。
+      顺序 if 因此形成一条 continuation 调用链，而不是把后续代码留在父函数。
     </div>
   </div>
 
   <div class="card">
-    <h3><span class="dot dm"></span>8.2 interrupted：return 如何穿过 if 继续向上退出</h3>
-    <p class="tip">C 的 <code>return</code> 写在 if 分支里时，必须能一路退出父函数。编译器用全局 <code>interrupted</code> 做协议：<code>0</code> 正常、<code>2</code> 表示 return。分支返回后，父函数用 <code>interruptedHandle</code> 决定是否继续 <code>return 0</code> 向上冒泡：</p>
-<pre class="code"><code><span class="cm">// compiler.cpp:51-56 — 统一的收尾片段</span>
+    <h3><span class="dot dm"></span>8.2 interrupted：return 如何穿过分支与分段</h3>
+    <p class="tip">C 的 <code>return</code> 写在 if 分支、continuation 或 label 段里时，必须能一路退出父函数。编译器用全局 <code>interrupted</code> 做协议：<code>0</code> 正常、<code>2</code> 表示 return。分支返回后，父函数用 <code>interruptedHandle</code> 决定是否继续 <code>return 0</code> 向上冒泡：</p>
+<pre class="code"><code><span class="cm">// compiler.cpp:56-63 — 统一的收尾片段</span>
 <span class="kw">static const</span> std::string &amp;interruptedHandle(<span class="kw">int</span> index) {
     <span class="kw">static const</span> std::string handles[] = {
         <span class="st">"execute if score &lt;name&gt; interrupted matches 1 run "</span>
@@ -1470,17 +1582,51 @@ scoreboard players set craftlang ifFlag 1   <span class="cm"># 成功走完 → 
 <span class="cm">// if 分支调用后紧跟：清理标记 + 必要时向上 return</span>
 ... run function &lt;name&gt;:&lt;branch&gt; with storage &lt;name&gt;
 interruptedHandle(0) + interruptedHandle(1)</code></pre>
+    <p class="tip" style="margin-top:8px">
+      每个函数（包括分支、continuation、label 段）末尾都会隐式追加 <code>scoreboard players set &lt;name&gt; interrupted 2</code> + <code>return 0</code>。
+      普通函数调用点会在调用后把 <code>interrupted = 2</code> 清零，因此被调函数正常结束不会错误地退出调用者；
+      而分支/continuation 的调用点保留非 0 值，让「整段控制流已经走完」继续向上传递。
+    </p>
     <div class="glow-box warn">
       <span class="a">⚠ 已知限制</span>：int 函数的空 <code>return;</code> 不会写 <code>return</code> objective，也不会置 <code>interrupted</code>，函数会继续执行到末尾——应写 <code>return &lt;expr&gt;;</code>。另外 <code>if</code> 条件只认结果 1，比较运算正常，但非零非一的值不会进分支。
     </div>
   </div>
 
   <div class="card">
-    <h3><span class="dot dm"></span>8.3 控制流全貌与后续规划</h3>
+    <h3><span class="dot dm"></span>8.3 goto/label：把函数切成段</h3>
+    <p class="tip"><code>label:</code> 会把其后的代码切成一个新段函数 <code>.f.{父}.f._{M}</code>。旧段在 label 处尾调用 <code>.l.{n}.l.</code> 后 <code>return 0</code>；<code>goto</code> 生成同样的三行。这样跳转不是「跳回同一函数的某一行」，而是「调用另一个段函数」。</p>
+<pre class="code"><code><span class="cm"># ═══ 旧段在 label 处收尾（goto 也生成同样三行）═══</span>
+execute store result storage craftlang functionSpace int 1 run scoreboard players get craftlang functionSpace
+function craftlang:.l.0.l. with storage craftlang
+return 0
+
+<span class="cm"># ═══ label 后的代码进入新段 .f.1.f._4.mcfunction ═══</span>
+<span class="cm"># ...label 后的语句...</span>
+scoreboard players set craftlang interrupted 2
+return 0</code></pre>
+    <table>
+      <tr><th style="width:180px">环节</th><th>做法</th></tr>
+      <tr><td>编译期</td><td>label 先分配文件内编号 <code>n</code>；旧段只写 <code>.l.{n}.l.</code> 占位符，不写最终函数名</td></tr>
+      <tr><td>符号表</td><td><code>"label": [{"number": n, "function": ".f.1.f._4"}]</code>，记录 label 与段函数的对应关系</td></tr>
+      <tr><td>链接期</td><td>先用函数编号映射把 <code>.f.1.f._4</code> 解析成全局函数名（如 <code>42_4</code>），再把所有 <code>.l.0.l.</code> 替换成该名字</td></tr>
+      <tr><td>支持范围</td><td>同一函数内前向/后向 goto、连续 label、label 位于 if/else 内部、goto 跳进 if/else 体；跨函数 goto 不合法</td></tr>
+    </table>
+    <p class="tip" style="margin-top:8px">
+      <span class="c">为什么先解析段函数名</span>：<code>.l.N.l.</code> 的目标本身是一个函数名，而这个函数名里还含有 <code>.f.{父}.f.</code> 占位符。
+      必须先做函数编号替换，再用结果替换 label 占位符，否则会漏掉段函数后缀 <code>_{M}</code>。
+    </p>
+    <div class="glow-box">
+      <span class="c">⚡ 示例</span>：<code>example/test_goto.c</code> 演示带条件的后向 goto 循环；<code>example/test_goto_if.c</code> 覆盖 8 组场景：label 在 if 内、label 在 else 内、goto 跳出 if、goto 跳进 if、连续 label、嵌套 if、label 落空、后向跳转。
+    </div>
+  </div>
+
+  <div class="card">
+    <h3><span class="dot dm"></span>8.4 控制流全貌与后续规划</h3>
     <table>
       <tr><th>控制流语句</th><th>编译策略</th><th>状态</th></tr>
-      <tr><td><code>if / else</code></td><td>独立分支函数 + <code>ifFlag</code> 二选一 + <code>with storage</code> 传栈帧</td><td><span class="g">已实现</span></td></tr>
-      <tr><td><code>return</code>（含分支内）</td><td><code>return</code> objective + <code>interrupted = 2</code> 逐层冒泡</td><td><span class="g">已实现</span></td></tr>
+      <tr><td><code>if / else</code></td><td>then / else / continuation 三个函数 + <code>ifFlag</code> 兜底 + <code>with storage</code> 传栈帧</td><td><span class="g">已实现</span></td></tr>
+      <tr><td><code>goto / label</code></td><td>label 切段 + <code>.l.{n}.l.</code> 占位符 + 链接器解析段函数名</td><td><span class="g">已实现</span></td></tr>
+      <tr><td><code>return</code>（含分支/分段内）</td><td><code>return</code> objective + <code>interrupted = 2</code> 逐层冒泡</td><td><span class="g">已实现</span></td></tr>
       <tr><td><code>while / for</code></td><td>按 <code>design.md</code> 规划为尾递归函数，末尾依条件决定是否继续</td><td><span class="a">未开始</span></td></tr>
       <tr><td>递归</td><td><code>functionSpace</code> 深度计数已就绪</td><td><span class="a">待实测</span></td></tr>
     </table>
@@ -1495,7 +1641,8 @@ interruptedHandle(0) + interruptedHandle(1)</code></pre>
     <h3><span class="dot dc"></span>9.1 命名约定</h3>
     <table>
       <tr><th style="width:200px">约定</th><th>说明</th></tr>
-      <tr><td><code>.f.{N}.f.</code></td><td>函数中间产物文件名，链接时替换为全局编号</td></tr>
+      <tr><td><code>.f.{N}.f.</code></td><td>函数体、分支、continuation、label 段的中间产物文件名；<code>_{M}</code> 后缀保留，链接时替换父函数编号</td></tr>
+      <tr><td><code>.l.{N}.l.</code></td><td>label 跳转占位符，<code>N</code> 为文件内 label 编号，链接时解析成段函数最终名</td></tr>
       <tr><td><code>.g.{N}.g.</code></td><td>全局变量计分板目标名，链接时替换为全局编号</td></tr>
       <tr><td><code>..name..</code></td><td>数据包名占位符，链接时替换为真实名字</td></tr>
       <tr><td><code>?(space)</code></td><td>栈帧占位符：全局上下文→<code>0</code>，函数内→<code>$(functionSpace)</code></td></tr>
@@ -1512,10 +1659,12 @@ interruptedHandle(0) + interruptedHandle(1)</code></pre>
       <tr><th style="width:200px">模式</th><th>代码位置</th><th>说明</th></tr>
       <tr><td><span class="c">表驱动分发</span></td><td><code>compiler.cpp:43-48</code></td><td><code>exprStatementKinds</code> 向量列出所有可作为语句的表达式类型，默认分支用 <code>std::find</code> 匹配</td></tr>
       <tr><td><span class="c">左值分类</span></td><td><code>compiler.cpp:20-27</code></td><td><code>binaryOperatorNeedLValue</code> 向量列出需要左值的运算符，赋值类走左值路径</td></tr>
-      <tr><td><span class="c">统一入口</span></td><td><code>compiler.cpp:155-167</code></td><td><code>addCommand</code> 自动区分全局/函数上下文，替换 <code>?(space)</code>，写入对应 content</td></tr>
-      <tr><td><span class="c">字符串替换</span></td><td><code>compiler.cpp:52-63</code></td><td><code>replaceAll</code> 全局替换占位符，用于链接器重写编号</td></tr>
-      <tr><td><span class="c">宏标记</span></td><td><code>compiler.cpp:65-81</code></td><td><code>addDollarPrefix</code>：含 <code>$</code> 的行自动加 <code>$</code> 前缀变成宏指令</td></tr>
-      <tr><td><span class="c">先局部后全局</span></td><td><code>compiler.cpp:139-154</code></td><td><code>find_var</code> 先在 <code>localVarsToInt</code> 查找，找不到再查 <code>globalVarsToInt</code></td></tr>
+      <tr><td><span class="c">统一入口</span></td><td><code>compiler.cpp:198-242</code></td><td><code>addCommand</code> 自动区分全局/函数上下文，替换 <code>?(space)</code>，写入对应 content</td></tr>
+      <tr><td><span class="c">字符串替换</span></td><td><code>compiler.cpp:64-76</code></td><td><code>replaceAll</code> 全局替换占位符，用于链接器重写编号</td></tr>
+      <tr><td><span class="c">宏标记</span></td><td><code>compiler.cpp:93-110</code></td><td><code>addDollarPrefix</code>：含 <code>$</code> 的行自动加 <code>$</code> 前缀变成宏指令</td></tr>
+      <tr><td><span class="c">先局部后全局</span></td><td><code>compiler.cpp:182-210</code></td><td><code>find_var</code> 先在 <code>localVarsToInt</code> 查找，找不到再查 <code>globalVarsToInt</code></td></tr>
+      <tr><td><span class="c">续延分段</span></td><td><code>compiler.cpp:722-777</code></td><td>if 之后的代码切换到 continuation 文件；顺序 if 形成调用链，后续代码不留在父函数</td></tr>
+      <tr><td><span class="c">标签分段</span></td><td><code>compiler.cpp:778-820</code></td><td>label 处结束旧段并切到新段函数；用 <code>.l.{n}.l.</code> 占位符延迟到链接期解析</td></tr>
     </table>
   </div>
 
@@ -1524,7 +1673,7 @@ interruptedHandle(0) + interruptedHandle(1)</code></pre>
     <p class="tip">
       编译器所有状态都是<span class="c">全局变量</span>（<code>compiler.cpp:29-48</code>）：
       <code>current_content</code>、<code>current_function</code>、<code>localVarsToInt</code>、<code>globalVarsToInt</code>、
-      <code>functionMap</code>、<code>tmp_counter</code>、<code>isInFunction</code> 等。
+      <code>functionMap</code>、<code>tmp_counter</code>、<code>isInFunction</code>、<code>labelToLabelMap</code>、<code>labelList</code> 等。
       这是<span class="c">有意为之</span>的单线程设计——编译器不需要并发，全局状态让代码更简洁。
     </p>
     <p class="tip" style="margin-top:8px">
@@ -1555,6 +1704,11 @@ interruptedHandle(0) + interruptedHandle(1)</code></pre>
         <td><code>Function</code></td>
         <td><code>name, return_type, parms, number, cursor, isExtern</code></td>
         <td>函数符号表条目。编译器登记，链接器合并重编号。</td>
+      </tr>
+      <tr>
+        <td><code>Label</code></td>
+        <td><code>name, number, function_name</code></td>
+        <td>label 符号条目。<code>number</code> 对应 <code>.l.{n}.l.</code>，<code>function_name</code> 是该 label 段函数的占位名（如 <code>.f.1.f._4</code>）。</td>
       </tr>
       <tr>
         <td><code>Var</code></td>
@@ -1596,10 +1750,10 @@ interruptedHandle(0) + interruptedHandle(1)</code></pre>
       <tr><td><code>存储 storage</code></td><td>函数调用的「参数快递箱」——调用前把实参打包进 storage，被调用方从 storage 取出</td><td>传递参数的快递盒</td></tr>
       <tr><td><code>宏函数 /function ... with</code></td><td>函数模板机制——同一份命令模板，每次调用时 <code>$(N)</code> 被替换为不同的值</td><td>一张填空表，每次填不同的数</td></tr>
       <tr><td><code>functionSpace</code></td><td>「栈指针」——调用深度计数器。调用时 +1，返回时 -1。局部变量用它做地址前缀</td><td>摞盘子，每层有自己的变量</td></tr>
-      <tr><td><code>ifFlag</code></td><td>控制流标记——then 分支正常结束置 1，父函数据此决定跳过 else</td><td>路口的「已走这边」路标</td></tr>
-      <tr><td><code>interrupted</code></td><td>return 协议——0 正常、2 表示 return，逐层向上穿透 if 与函数调用</td><td>「立即下班」的传递令牌</td></tr>
+      <tr><td><code>ifFlag</code></td><td>控制流标记——then/else 正常结束时尾调用 continuation 并置 1，父函数只在仍为 0 时补调 else / continuation</td><td>路口的「已走这边」路标</td></tr>
+      <tr><td><code>interrupted</code></td><td>return 协议——0 正常、2 表示 return，逐层向上穿透分支、continuation、label 段与函数调用</td><td>「立即下班」的传递令牌</td></tr>
     </table>
-    <p class="tip" style="margin-top:12px">这四个全局 objective（<code>functionSpace</code> / <code>tmp</code> / <code>ifFlag</code> / <code>interrupted</code>）由 <code>start.mcfunction</code> 统一创建并初始化。详见 <a href="#if-section" style="color:var(--cyan)">§8 控制流</a>。</p>
+    <p class="tip" style="margin-top:12px">这些全局 objective（<code>functionSpace</code> / <code>tmp</code> / <code>ifFlag</code> / <code>interrupted</code>）由 <code>start.mcfunction</code> 统一创建并初始化。详见 <a href="#if-section" style="color:var(--cyan)">§8 控制流</a>。</p>
   </div>
 
   <div class="card">
@@ -1709,6 +1863,10 @@ build\craftlang.exe example\test.c
 build\craftlang.exe example\test2.c
 build\craftlang.exe example\test_scope.c
 
+<span class="cm"># 控制流示例（单独编译验证，不参与默认 setting.json 链接）</span>
+build\craftlang.exe example\test_goto.c
+build\craftlang.exe example\test_goto_if.c
+
 <span class="cm"># 2. 链接成完整数据包（mcstd 必须包含在内，否则 print_int 报未定义 extern）</span>
 build\craftlinker.exe example\setting.json
 
@@ -1734,7 +1892,7 @@ build\craftsim.exe</code></pre>
 │  ├─ craftlang/
 │  │  ├─ <span class="dir">config.h</span>       <span class="cm">// 编译器配置结构体</span>
 │  │  ├─ <span class="dir">lang.h</span>          <span class="cm">// AST 遍历接口（Cursor, CursorHash, all_cursors）</span>
-│  │  └─ <span class="dir">compiler.h</span>      <span class="cm">// 代码生成接口（Function, Var, ExprResult, deal_xxx）</span>
+│  │  └─ <span class="dir">compiler.h</span>      <span class="cm">// 代码生成接口（Function, Var, Label, ExprResult, deal_xxx）</span>
 │  ├─ linker/
 │  │  ├─ <span class="dir">config.h</span>        <span class="cm">// 链接器配置结构体</span>
 │  │  └─ <span class="dir">linker.h</span>        <span class="cm">// 链接器接口（linkFile, dealFile, link）</span>
@@ -1749,10 +1907,10 @@ build\craftsim.exe</code></pre>
 │  ├─ compiler/
 │  │  ├─ <span class="dir">main.cpp</span>        <span class="cm">// 编译器入口：libclang 解析 + AST 遍历</span>
 │  │  ├─ <span class="dir">lang.cpp</span>        <span class="cm">// AST 收集（collectChildrenCallback）与打印</span>
-│  │  └─ <span class="dir">compiler.cpp</span>    <span class="cm">// 代码生成核心（deal_cursor / deal_expr / 符号表）</span>
+│  │  └─ <span class="dir">compiler.cpp</span>    <span class="cm">// 代码生成核心（deal_cursor / deal_expr / continuation / label 分段 / 符号表）</span>
 │  ├─ linker/
 │  │  ├─ <span class="dir">main.cpp</span>        <span class="cm">// 链接器入口：读取配置</span>
-│  │  └─ <span class="dir">linker.cpp</span>      <span class="cm">// 链接器核心：符号合并 / 编号重写 / 数据包组装</span>
+│  │  └─ <span class="dir">linker.cpp</span>      <span class="cm">// 链接器核心：符号合并 / 编号与 label 重写 / 数据包组装</span>
 │  └─ sim/
 │     ├─ <span class="dir">main.cpp</span>        <span class="cm">// 模拟器入口：固定加载 example/test</span>
 │     ├─ <span class="dir">storage.cpp</span>     <span class="cm">// NBT / storage / scoreboard 读写</span>
@@ -1774,7 +1932,8 @@ build\craftsim.exe</code></pre>
 │  ├─ <span class="dir">test_scope.c</span>     <span class="cm">// 块级作用域示例</span>
 │  ├─ <span class="dir">test_while.c</span>     <span class="cm">// 循环目标示例（当前编译报 unsupported cursor）</span>
 │  ├─ <span class="dir">test_for.c</span>       <span class="cm">// 循环目标示例（当前编译报 unsupported cursor）</span>
-│  ├─ <span class="dir">test_goto.c</span>      <span class="cm">// goto 相关示例</span>
+│  ├─ <span class="dir">test_goto.c</span>      <span class="cm">// 后向 goto 示例</span>
+│  ├─ <span class="dir">test_goto_if.c</span>   <span class="cm">// goto/label 与 if/else 组合的 8 组场景</span>
 │  ├─ <span class="dir">test/</span>            <span class="cm">// 手写数据包，供 craftsim 读取</span>
 │  └─ <span class="dir">setting.json</span>     <span class="cm">// 链接配置（数据包名 + 链接文件列表）</span>
 ├─ <span class="dir">CMakeLists.txt</span>       <span class="cm">// 构建脚本</span>
@@ -1795,8 +1954,8 @@ build\craftsim.exe</code></pre>
       </div>
       <div class="ver" style="border-left-color:var(--amber)">
         <span class="v">V2.0 🔄</span>
-        <span class="desc">控制流：<code>if/else</code> 已实现（<code>ifFlag</code> + <code>interrupted</code>）；<code>while/for</code>、受限指针、变长数组、混合构建、递归实测未开始</span>
-        <span class="mark">部分完成（2026-11）</span>
+        <span class="desc">控制流：<code>if/else</code> 已改为 continuation 模型，<code>goto/label</code> 已实现（<code>.l.N.l.</code> + 链接器解析）；<code>while/for</code>、受限指针、变长数组、混合构建、递归实测未开始</span>
+        <span class="mark">部分完成（2026-12）</span>
       </div>
       <div class="ver">
         <span class="v">V2.5</span>

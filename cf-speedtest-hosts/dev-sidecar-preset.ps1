@@ -29,7 +29,7 @@ param(
     [string]$Action = 'Preview',
     [ValidateSet('Balanced', 'Speed', 'Latency', 'Multi')]
     [string]$Strategy = 'Balanced',
-    [string[]]$Hosts = @('dash.cloudflare.com', 'opencode.xlm321.dpdns.org'),
+    [string[]]$Hosts = @('dash.cloudflare.com', 'your-host.example'),
     [int]$Count = 3,
     [string[]]$IpOverride
 )
